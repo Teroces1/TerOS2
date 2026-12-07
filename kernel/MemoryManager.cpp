@@ -1,5 +1,4 @@
 #include "MemoryManager.hpp"
-#include "VBE/VBE.hpp"
 using namespace MEM;
 
 MemoryManager* MemoryManager::Instance = nullptr;
@@ -186,10 +185,12 @@ int MemoryManager::InitPaging(uint64_t realFrameBufferAddr, uint64_t frameBuffer
     if (realFrameBufferAddr & 0x1FFFFF) { // make sure the given real frame buffer is aligned to 2mb large pages
         return 4;
     }
-    int frameBufferPagesReq = (frameBufferSize - 1) / 4096 + 1;
-    for (int i = 0; i < frameBufferPagesReq; i++) {
-        MapAddress(frameBufferAddressSpace + 0x200000*i, realFrameBufferAddr + 0x200000*i, true, false, 1);
-    }
+
+    frameBufferMMIO = MapMMIO(realFrameBufferAddr, frameBufferSize, 0, 1);
+    // int frameBufferPagesReq = (frameBufferSize - 1) / 4096 + 1;
+    // for (int i = 0; i < frameBufferPagesReq; i++) {
+    //     MapAddress(frameBufferAddressSpace + 0x200000*i, realFrameBufferAddr + 0x200000*i, true, false, 1);
+    // }
 
     if (MapAddress(kernelVirtAddr, kernelPhysAddr, true, false, 2)) return 2;
     if (MapAddress(kernelVirtAddr + 0x40000000, kernelPhysAddr + 0x40000000, true, false, 2)) return 2;
@@ -235,7 +236,7 @@ uint64_t* MemoryManager::LoadPageEntry(uint64_t entry) {
     return PhysicalAddressToPtr<uint64_t>(addr);
 }
 
-int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEnabled, bool userLevel, int pageSizeLevel) {    // page size level 0: 4kib, 1: 2mib, 3: 1gib
+int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEnabled, bool userLevel, int pageSizeLevel, uint64_t flags) {    // page size level 0: 4kib, 1: 2mib, 3: 1gib
     int pml4Index = (virtAddr >> 39) & 0x1FF;
     uint64_t *pml4_ptr = LoadPageEntry(pml4RealAddr);
 
@@ -250,7 +251,7 @@ int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEn
 
     if (pageSizeLevel == 2) {
         if (supports1GBPages) {
-            pdpt_ptr[pdptIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, true);
+            pdpt_ptr[pdptIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, true) | flags;
         } else {
             if (!(pdpt_ptr[pdptIndex] & 0x1)) {
                 uint64_t physAddr = CreateSinglePageMap();
@@ -262,7 +263,7 @@ int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEn
 
             uint64_t *pd_ptr = LoadPageEntry(pdpt_ptr[pdptIndex]);
             for (int pdIndex = 0; pdIndex < 512; pdIndex++) {
-                pd_ptr[pdIndex] = FormatPageEntry(realAddr + pdIndex*0x200000, writeEnabled, userLevel, true);
+                pd_ptr[pdIndex] = FormatPageEntry(realAddr + pdIndex*0x200000, writeEnabled, userLevel, true) | flags;
             }
         }
     } else {
@@ -279,7 +280,7 @@ int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEn
         uint64_t *pd_ptr = LoadPageEntry(pdpt_ptr[pdptIndex]);
 
         if (pageSizeLevel == 1) {
-            pd_ptr[pdIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, true);
+            pd_ptr[pdIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, true) | flags;
         } else {
             if (!(pd_ptr[pdIndex] & 0x1)) {
                 uint64_t physAddr = CreateSinglePageMap();
@@ -294,7 +295,7 @@ int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEn
             if (pt_ptr[ptIndex] & 0x1) {
                 return 3;   // already allocated (deallocate first)
             }
-            pt_ptr[ptIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, false);
+            pt_ptr[ptIndex] = FormatPageEntry(realAddr, writeEnabled, userLevel, false) | flags;
         }
     }
 
@@ -309,6 +310,66 @@ int MemoryManager::RequestPage(uint64_t virtAddr) {    // allocate 4kib physical
     }
 
     return MapAddress(virtAddr, realAddr, true, false, 0);
+}
+
+WalkPagesRetType MemoryManager::WalkPages(uint64_t virtAddr) {
+    int pml4Index = (virtAddr >> 39) & 0x1FF;
+    uint64_t *pml4_ptr = LoadPageEntry(pml4RealAddr);
+
+    if (!(pml4_ptr[pml4Index] & 0x1)) return {0, 0}; // page not mapped
+    
+    // pdpt
+    int pdptIndex = (virtAddr>>30) & 0x1FF;
+    uint64_t *pdpt_ptr = LoadPageEntry(pml4_ptr[pml4Index]);
+    
+    if (!(pdpt_ptr[pdptIndex] & 0x1)) return {0, 0}; // page not mapped
+
+    if (pdpt_ptr[pdptIndex] & 0x80) {   // large page found
+        return {pdpt_ptr[pdptIndex] & 0x000FFFFFC0000000ULL, 0x3FFFFFFFULL};
+    }
+
+    // pd
+    int pdIndex = (virtAddr>>21) & 0x1FF;
+    uint64_t *pd_ptr = LoadPageEntry(pdpt_ptr[pdptIndex]);
+
+    if (!(pd_ptr[pdIndex] & 0x1)) return {0, 0}; // page not mapped
+
+    if (pd_ptr[pdIndex] & 0x80) { // large page found
+        return {pd_ptr[pdIndex] & 0x000FFFFFFFE00000ULL, 0x1FFFFFULL};
+    }
+
+    // pt
+    int ptIndex = (virtAddr>>12) & 0x1FF;
+    uint64_t *pt_ptr = LoadPageEntry(pd_ptr[pdIndex]);
+
+    if (!(pt_ptr[ptIndex] & 0x1)) return {0, 0}; // page not mapped
+
+    return {pt_ptr[ptIndex] & 0x000FFFFFFFFFF000ULL, 0xFFFULL};
+}
+
+uint64_t MemoryManager::MapMMIO(uint64_t mmioAddress, uint64_t size, uint64_t flags, int pageSizeLevel) {
+    if (size == 0) return 1;
+    uint64_t numSmallPages = pageSizeLevel == 2 ? 512*512 : (pageSizeLevel == 1 ? 512 : 1);
+    uint64_t bytesPerPage = numSmallPages * 4096;
+    mmioIndex = ((mmioIndex + numSmallPages - 1) & ~(numSmallPages -1));
+
+    uint64_t virtAddr = mmioAddressSpace | (mmioIndex*4096);
+    uint64_t physAddr = mmioAddress & ~(bytesPerPage-1);
+    int numPagesReq = static_cast<int>(((size + mmioAddress - physAddr)-1) / bytesPerPage + 1);
+
+    uint64_t res = virtAddr | (mmioAddress & (bytesPerPage-1));
+
+    for (int i = 0; i < numPagesReq; i++) {
+        int res = MapAddress(virtAddr, physAddr, true, false, pageSizeLevel, flags);
+        if (res != 0) {
+            return res;
+        }
+        mmioIndex += numSmallPages;
+        virtAddr += bytesPerPage;
+        physAddr += bytesPerPage;
+    }
+
+    return res;
 }
 
 

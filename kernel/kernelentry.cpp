@@ -3,6 +3,7 @@
 #include "VBE/FONT.h"
 #include "MemoryManager.hpp"
 #include "InterruptManager.hpp"
+#include "DriveManager.hpp"
 
 
 // alignas(16) static uint8_t kernelStack[16384]; // 16 KiB stack
@@ -108,8 +109,8 @@ void CRASH() {
 }
 
 
+
 extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPacket) {
-    // CRASH();
     const volatile EntryTypes::GopModeInfo &gopmode = kernelEntryPacket->ModeTablePtr[kernelEntryPacket->ModeSelected];
 
     VBE::Display mainDisplay(gopmode, reinterpret_cast<uint8_t *>(initialFrameBufferStart + (kernelEntryPacket->FrameBufferBase & 0x1FFFFFull)));
@@ -117,48 +118,16 @@ extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPack
 
     mainDisplay.ClearFront(VBE::BLACK);
 
-    // if (Supports1GBPages()) {
-    //     mainDisplay.ClearFront(mainDisplay.GetRGB(100, 205, 255));
-    // } else {
-    //     mainDisplay.ClearFront(mainDisplay.GetRGB(255, 005, 100));
-    // }
 
     MEM::MemoryManager memMgr;
 
     memMgr.InitializeUsableMemoryMap(kernelEntryPacket);
 
-    mainDisplay.testPrint("max usable ram: ", memMgr.totalRAMSize, 10);
-    mainDisplay.testPrint("hardware rsrvd: ", memMgr.hardwareUsedRAM, 10);
-    mainDisplay.testPrint("software rsrvd: ", memMgr.otherReservedRAM, 10);
-    mainDisplay.testPrint("ram usage: (initially its only kernel itself and the ram bitmaps)");
-    mainDisplay.testPrint("init  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-    
-
     memMgr.InitPaging(kernelEntryPacket->FrameBufferBase, kernelEntryPacket->FrameBufferSize);
-    mainDisplay.SetFrameBuffer(reinterpret_cast<volatile uint8_t*>(MEM::frameBufferAddressSpace));
+    mainDisplay.SetFrameBuffer(reinterpret_cast<volatile uint8_t*>(memMgr.getFrameBufferAddress()));
 
-    mainDisplay.testPrint(" <   paging init   >");
-    
-    mainDisplay.testPrint("page  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
 
     memMgr.InitHeap(0x4000);    // 16 KiB
-    mainDisplay.testPrint(" <   heap init /w 16 KiB   >");
-
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-
-    mainDisplay.testPrint(" <   kmalloc(0x3F00)   >");
-    uint8_t *testPtr1 = static_cast<uint8_t*>(memMgr.kmalloc(0x3F00));
-
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-
-    mainDisplay.testPrint(" <   kmalloc(0x1000)   >");
-    uint8_t *testPtr2 = static_cast<uint8_t*>(memMgr.kmalloc(0x1000));
-
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-
-    mainDisplay.testPrint(" <   kfree(ptr1)   >");
-    memMgr.kfree(testPtr1);
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
 
     MEM::HeapData heapData;
 
@@ -169,40 +138,6 @@ extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPack
     mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
     mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
 
-    void *ptrsList[100];
-
-    for (int i = 0; i < 100; i++) {
-        ptrsList[i] = memMgr.kmalloc(4095 - sizeof(MEM::HeapNode));    // allocate one less bytes than page size on purpose
-    }
-    
-    mainDisplay.testPrint(" <   malloc (100 pointers)   >");
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-
-
-    memMgr.getTotalHeapUsed(heapData);
-
-    mainDisplay.testPrint("RAM used by heap: ", heapData.HeapStructSize, 10);
-    mainDisplay.testPrint("Heap Size: ", heapData.TotalCapacity, 10);
-    mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
-    mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
-
-
-    for (int i = 0; i < 100; i++) {
-        memMgr.kfree(ptrsList[i]);
-    }
-
-    mainDisplay.testPrint(" <   free (100 pointers)   >");
-    mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-
-
-    memMgr.getTotalHeapUsed(heapData);
-
-    mainDisplay.testPrint("RAM used by heap: ", heapData.HeapStructSize, 10);
-    mainDisplay.testPrint("Heap Size: ", heapData.TotalCapacity, 10);
-    mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
-    mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
-        
-
     INT::InterruptManager intMgr;
     intMgr.RegisterFallbackHandler(CPU_EXCEPTION);
     for (uint8_t i = 0; i < 32; i++) {
@@ -210,40 +145,177 @@ extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPack
     }
     intMgr.enableInterrupts();
 
-    // -- should trigger divide by 0
-    // int test = 5;
-    // int test2 = 0;
-    // int test3 = test / test2;
+    // init done
+    mainDisplay.testPrint("Testing reading from sector 2048! ");
 
-    uint64_t testbytes = memMgr.totalRAMSize / 0x10000;
-
+    DriveManager::BlockDevices blockDevices;
     
-    for (volatile uint64_t i = 0; i < 10000000000ull; i++) { __asm__ volatile("nop"); }
+    // uint8_t *sectorReadTest = reinterpret_cast<uint8_t*>(memMgr.kmalloc(512));
+    // bool success = blockDevices.readSectors(2048, 1, sectorReadTest);
+    // mainDisplay.testPrint("success: ", success, 10);
+    // mainDisplay.testPrint("  0: 0x", sectorReadTest[0], 16);
+    // mainDisplay.testPrint("  1: 0x", sectorReadTest[1], 16);
+    // mainDisplay.testPrint("510: 0x", sectorReadTest[510], 16);
+    // mainDisplay.testPrint("511: 0x", sectorReadTest[511], 16);
+    // uint8_t *buffer = reinterpret_cast<uint8_t*>(memMgr.kmalloc(512));
+    uint8_t buffer[512];
 
+    mainDisplay.testPrint("Success Drives: ", blockDevices.FindDrives(mainDisplay), 10);
+    mainDisplay.testPrint("BAR5: 0x", blockDevices.BAR5, 16);
 
-    int count = 0;
-    mainDisplay.ClearFront();
-    mainDisplay.testPrintLine = 0;
+    mainDisplay.testPrint("Success Setup: ", static_cast<int>(blockDevices.setupSata(mainDisplay)), 10);
+    mainDisplay.testPrint("Success Read: ", static_cast<int>(blockDevices.sataReadSectors(2048, 1, buffer)), 10);
 
+    mainDisplay.testPrint("[  0]: 0x", buffer[0], 16);
+    mainDisplay.testPrint("[  1]: 0x", buffer[1], 16);
+    mainDisplay.testPrint("[510]: 0x", buffer[510], 16);
+    mainDisplay.testPrint("[511]: 0x", buffer[511], 16);
 
-    // will allocate memory forever, and attempt to write to it. at some point, memory will run out, kmalloc will return nullptr, and writing to it will cause page fault
-    while (1) {
-        uint8_t *ptr = reinterpret_cast<uint8_t*>(memMgr.kmalloc(testbytes));
-        // if (count %50 == 0)
-            mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
-        if (count %2000 != 0)
-            mainDisplay.testPrintLine --;
-        *ptr = 3;
-        
-        count++;
-    }
-
-    // -- should trigger page fault
-    // uint64_t testAddr = 0x5238;
-    // *reinterpret_cast<uint8_t *>(testAddr) = 5;
-
+    DriveManager::Fat32System fat32;
+    mainDisplay.testPrint("Success Fat32: ", static_cast<int>(fat32.initFat32()), 10);
 
     while (1) {
         __asm__ volatile("hlt");
     }
 }
+
+
+// extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPacket) {
+//     // CRASH();
+//     const volatile EntryTypes::GopModeInfo &gopmode = kernelEntryPacket->ModeTablePtr[kernelEntryPacket->ModeSelected];
+
+//     VBE::Display mainDisplay(gopmode, reinterpret_cast<uint8_t *>(initialFrameBufferStart + (kernelEntryPacket->FrameBufferBase & 0x1FFFFFull)));
+//     primaryDisplay = &mainDisplay;
+
+//     mainDisplay.ClearFront(VBE::BLACK);
+
+//     // if (Supports1GBPages()) {
+//     //     mainDisplay.ClearFront(mainDisplay.GetRGB(100, 205, 255));
+//     // } else {
+//     //     mainDisplay.ClearFront(mainDisplay.GetRGB(255, 005, 100));
+//     // }
+
+//     MEM::MemoryManager memMgr;
+
+//     memMgr.InitializeUsableMemoryMap(kernelEntryPacket);
+
+//     mainDisplay.testPrint("max usable ram: ", memMgr.totalRAMSize, 10);
+//     mainDisplay.testPrint("hardware rsrvd: ", memMgr.hardwareUsedRAM, 10);
+//     mainDisplay.testPrint("software rsrvd: ", memMgr.otherReservedRAM, 10);
+//     mainDisplay.testPrint("ram usage: (initially its only kernel itself and the ram bitmaps)");
+//     mainDisplay.testPrint("init  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+    
+
+//     memMgr.InitPaging(kernelEntryPacket->FrameBufferBase, kernelEntryPacket->FrameBufferSize);
+//     mainDisplay.SetFrameBuffer(reinterpret_cast<volatile uint8_t*>(MEM::frameBufferAddressSpace));
+
+//     mainDisplay.testPrint(" <   paging init   >");
+    
+//     mainDisplay.testPrint("page  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+//     memMgr.InitHeap(0x4000);    // 16 KiB
+//     mainDisplay.testPrint(" <   heap init /w 16 KiB   >");
+
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+//     mainDisplay.testPrint(" <   kmalloc(0x3F00)   >");
+//     uint8_t *testPtr1 = static_cast<uint8_t*>(memMgr.kmalloc(0x3F00));
+
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+//     mainDisplay.testPrint(" <   kmalloc(0x1000)   >");
+//     uint8_t *testPtr2 = static_cast<uint8_t*>(memMgr.kmalloc(0x1000));
+
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+//     mainDisplay.testPrint(" <   kfree(ptr1)   >");
+//     memMgr.kfree(testPtr1);
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+//     MEM::HeapData heapData;
+
+//     memMgr.getTotalHeapUsed(heapData);
+
+//     mainDisplay.testPrint("RAM used by heap: ", heapData.HeapStructSize, 10);
+//     mainDisplay.testPrint("Heap Size: ", heapData.TotalCapacity, 10);
+//     mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
+//     mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
+
+//     void *ptrsList[100];
+
+//     for (int i = 0; i < 100; i++) {
+//         ptrsList[i] = memMgr.kmalloc(4095 - sizeof(MEM::HeapNode));    // allocate one less bytes than page size on purpose
+//     }
+    
+//     mainDisplay.testPrint(" <   malloc (100 pointers)   >");
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+
+//     memMgr.getTotalHeapUsed(heapData);
+
+//     mainDisplay.testPrint("RAM used by heap: ", heapData.HeapStructSize, 10);
+//     mainDisplay.testPrint("Heap Size: ", heapData.TotalCapacity, 10);
+//     mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
+//     mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
+
+
+//     for (int i = 0; i < 100; i++) {
+//         memMgr.kfree(ptrsList[i]);
+//     }
+
+//     mainDisplay.testPrint(" <   free (100 pointers)   >");
+//     mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+
+
+//     memMgr.getTotalHeapUsed(heapData);
+
+//     mainDisplay.testPrint("RAM used by heap: ", heapData.HeapStructSize, 10);
+//     mainDisplay.testPrint("Heap Size: ", heapData.TotalCapacity, 10);
+//     mainDisplay.testPrint("Heap Used: ", heapData.TotalUsed, 10);
+//     mainDisplay.testPrint("Num Blocks: ", heapData.TotalBlocks, 10);
+        
+
+//     INT::InterruptManager intMgr;
+//     intMgr.RegisterFallbackHandler(CPU_EXCEPTION);
+//     for (uint8_t i = 0; i < 32; i++) {
+//         intMgr.RegisterHandler(i, CPU_EXCEPTION);
+//     }
+//     intMgr.enableInterrupts();
+
+//     // -- should trigger divide by 0
+//     // int test = 5;
+//     // int test2 = 0;
+//     // int test3 = test / test2;
+
+//     uint64_t testbytes = memMgr.totalRAMSize / 0x10000;
+
+    
+//     for (volatile uint64_t i = 0; i < 10000000000ull; i++) { __asm__ volatile("nop"); }
+
+
+//     int count = 0;
+//     mainDisplay.ClearFront();
+//     mainDisplay.testPrintLine = 0;
+
+
+//     // will allocate memory forever, and attempt to write to it. at some point, memory will run out, kmalloc will return nullptr, and writing to it will cause page fault
+//     while (1) {
+//         uint8_t *ptr = reinterpret_cast<uint8_t*>(memMgr.kmalloc(testbytes));
+//         // if (count %50 == 0)
+//             mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+//         if (count %2000 != 0)
+//             mainDisplay.testPrintLine --;
+//         *ptr = 3;
+        
+//         count++;
+//     }
+
+//     // -- should trigger page fault
+//     // uint64_t testAddr = 0x5238;
+//     // *reinterpret_cast<uint8_t *>(testAddr) = 5;
+
+
+//     while (1) {
+//         __asm__ volatile("hlt");
+//     }
+// }

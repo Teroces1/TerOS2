@@ -1,11 +1,71 @@
 #ifndef TYPES_H
 #define TYPES_H
 
+
 namespace Kernel {
     using uint8_t  = __UINT8_TYPE__;
     using uint16_t = __UINT16_TYPE__;
     using uint32_t = __UINT32_TYPE__;
     using uint64_t = __UINT64_TYPE__;
+
+    inline void outb(uint16_t port, uint8_t val) {
+        asm volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+    }
+
+    inline uint8_t inb(uint16_t port) {
+        uint8_t ret;
+        asm volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
+        return ret;
+    }
+
+    inline void outw(uint16_t port, uint16_t val) {
+        asm volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
+    }
+
+    inline uint16_t inw(uint16_t port) {
+        uint16_t ret;
+        asm volatile ("inw %1, %0" : "=a"(ret) : "Nd"(port));
+        return ret;
+    }
+
+    static inline void outl(uint16_t port, uint32_t val) {
+        asm volatile ("outl %0, %1" : : "a"(val), "Nd"(port));
+    }
+
+    static inline uint32_t inl(uint16_t port) {
+        uint32_t ret;
+        asm volatile ("inl %1, %0" : "=a"(ret) : "Nd"(port));
+        return ret;
+    }
+
+    namespace ERRORS {
+        enum class SataSetupResult {
+            SUCCESS = 0,
+
+            NO_SATA_DEVICE = 1,     // if no valid sata devices was found (no bar5)
+            NO_DEVICE_PORTS = 2,    // 0 devices ports listed in config
+            NO_VALID_PORTS = 3,     // ports listed, but 0 valid ports found
+            FAILED_ALLOCATION = 4,
+
+        };
+
+        enum class SataReadResult {
+            SUCCESS = 0,
+
+            NO_SATA_PORT = 1,
+            DISK_ERROR = 2,
+            UNMAPPED_BUFFER = 3,
+        };
+
+        enum class Fat32InitResult {
+            SUCCESS = 0,
+
+            DRIVE_READ_FAILURE = 1,
+            MISSING_GPT_HEADER = 2,
+            NO_ESP_PARTITION = 3,
+            MISSING_BOOT_SECTOR_SIGNATURE = 4,
+        };
+    }
 
     namespace EntryTypes {
         struct __attribute__((packed)) E820Entry{

@@ -6,7 +6,7 @@
 using namespace Kernel;
 
 namespace MEM {
-    constexpr uint64_t frameBufferAddressSpace = 0xFFFF'FF70'0000'0000; // dedicates 64 GiB right before virtual memory
+    constexpr uint64_t mmioAddressSpace = 0xFFFF'FF70'0000'0000; // dedicates 64 GiB right before virtual memory
     constexpr uint64_t virtualMemory = 0xFFFF'FF80'0000'0000;
     constexpr uint64_t maxHHDM = 0xFFFF'FFC0'0000'0000;
 
@@ -59,6 +59,11 @@ namespace MEM {
         uint64_t TotalUsed;
     };
 
+    struct WalkPagesRetType {
+        uint64_t base;
+        uint64_t offsetMask;
+    };
+
 
     class MemoryManager {
     public:
@@ -93,18 +98,41 @@ namespace MEM {
             return reinterpret_cast<T*>(pagingEnabled ? virtualMemory + addr : addr);
         }
 
+        template <typename T = void>
+        static inline T* Phys2Virt(T *addr) {
+            return reinterpret_cast<T*>(reinterpret_cast<uint64_t>(addr) | virtualMemory);
+        }
+        template <typename T = void>
+        static inline T* Virt2Phys(T *addr) {
+            return reinterpret_cast<T*>(reinterpret_cast<uint64_t>(addr) & ~virtualMemory);
+        }
+
+        static inline uint64_t Phys2Virt(uint64_t addr) {
+            return addr | virtualMemory;
+        }
+        static inline uint64_t Virt2Phys(uint64_t addr) {
+            return addr & ~virtualMemory;
+        }
+
         uint64_t* LoadPageEntry(uint64_t entry);
 
-        int MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEnabled, bool userLevel, int pageSizeLevel);
+        int MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEnabled, bool userLevel, int pageSizeLevel, uint64_t flags = 0);
 
         int RequestPage(uint64_t virtAddr);
 
+        WalkPagesRetType WalkPages(uint64_t virtAddr);
+
+        uint64_t MapMMIO(uint64_t mmioAddress, uint64_t size, uint64_t flags, int pageSizeLevel);
 
         int InitHeap(int startingSizeBytes);
 
         void * kmalloc(int bytes);
 
         void getTotalHeapUsed(HeapData &data);
+
+        inline uint64_t getFrameBufferAddress() {
+            return frameBufferMMIO;
+        }
 
 
         void kfree(void *ptr);
@@ -123,6 +151,10 @@ namespace MEM {
         bool pagingEnabled = false;     // bootloader enables basic paging, so use identity mapped addresses until this turns on
         int lastAllocatedFrameIndex = 0;    // points to the last index + 1
 
+        int mmioIndex = 0;  // num 4kib pages mapped so far
+        // maxIndex < 0x10'0000'0000 / 0x1000
+
+        uint64_t frameBufferMMIO = 0;
 
         HeapNode *head;
 
