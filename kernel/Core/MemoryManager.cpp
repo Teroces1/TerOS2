@@ -33,14 +33,14 @@ int MemoryManager::InitializeUsableMemoryMap(const EntryTypes::KernelEntryPacket
                 highestAddress = endAddr;
             }
 
-            if (entry.numberOfPages > largestBlockSize && entry.physicalStart <= 0x40000000) { // safety check to ensure first 1 gb of identity mapped space is used (mapped from bootloader)
+            if (entry.numberOfPages > largestBlockSize && entry.physicalStart <= 0x40000000ULL) { // safety check to ensure first 1 gb of identity mapped space is used (mapped from bootloader)
                 largestBlockSize = entry.numberOfPages;
                 largestBlockStart = entry.physicalStart;
             }
 
-            totalRAMSize += entry.numberOfPages * 4096;
+            totalRAMSize += entry.numberOfPages * 4096ULL;
         } else {
-            hardwareUsedRAM += entry.numberOfPages*4096;
+            hardwareUsedRAM += entry.numberOfPages*4096ULL;
         }
     }
     
@@ -51,20 +51,19 @@ int MemoryManager::InitializeUsableMemoryMap(const EntryTypes::KernelEntryPacket
     maxUsableRealAddr = highestAddress;
 
     
-    memoryMapLength = static_cast<int>((highestAddress-1) / (8 * 4096)) + 1;    // hopefully this rounding trick will work to always round up
+    memoryMapLength = static_cast<int>((highestAddress-1) / (8ULL * 4096ULL)) + 1;    // hopefully this rounding trick will work to always round up
     int newLength = (memoryMapLength + 7) & ~7;   // rounding up to multiple of 8
 
-    hardwareUsedRAM += 4096*(newLength - memoryMapLength);
+    hardwareUsedRAM += 4096ULL*static_cast<uint64_t>(newLength - memoryMapLength);
     memoryMapLength = newLength;
 
+    // TODO: instead of checking just the largest block, choose a block thats enough dynamically
     if (largestBlockStart <= kernelStartAddr && largestBlockStart + memoryMapLength >= kernelStartAddr) {
         // this is where the kernel is too, so we must move the largest block start to be where the kernel ends
         largestBlockStart = kernelEndAddr;
     }
     usableMemoryMap = reinterpret_cast<uint8_t*>(largestBlockStart);
 
-
-    usableMemoryMap[0+memoryMapLength-1] = 0xFF;
 
 
     for (int i = 0; i < memoryMapLength; i++) {
@@ -84,22 +83,22 @@ int MemoryManager::InitializeUsableMemoryMap(const EntryTypes::KernelEntryPacket
 
             while (currentAddr < endAddr) {
                 if ((currentAddr >= largestBlockStart && currentAddr < largestBlockStart+memoryMapLength) ||
-                    (currentAddr >= (kernelStartAddr & ~0xFFF) && currentAddr < ((kernelEndAddr + 4095) & ~0xFFF))) { // automatically allocate
-                    currentAddr += 4096;
+                    (currentAddr >= (kernelStartAddr & ~0xFFFULL) && currentAddr < ((kernelEndAddr + 4095ULL) & ~0xFFFULL))) { // automatically allocate
+                    currentAddr += 4096ULL;
                     continue;   // skip this cause its already taken up by the memory map and kernel
-                } else if (currentAddr < 0x100000) { // automatically allocate
-                    currentAddr += 4096;
-                    otherReservedRAM += 4096;   // count it as other reserved for memory count stats
+                } else if (currentAddr < 0x100000ULL) { // automatically allocate
+                    currentAddr += 4096ULL;
+                    otherReservedRAM += 4096ULL;   // count it as other reserved for memory count stats
                     continue;   // skip this cause its reserved ram
                 }
-                int page = static_cast<int>((currentAddr) / 4096);
+                int page = static_cast<int>((currentAddr) / 4096ULL);
 
                 int bit = page % 8;
                 int index = page / 8;
 
                 usableMemoryMap[index] &= ~(1u << bit);
 
-                currentAddr += 4096;
+                currentAddr += 4096ULL;
             }
         }
     }
@@ -132,7 +131,7 @@ uint64_t MemoryManager::RequestFrame() {
 
             lastAllocatedFrameIndex = i;
 
-            return (i*8 + bit) * 4096;
+            return (static_cast<uint64_t>(i)*8ULL + static_cast<uint64_t>(bit)) * 4096ULL;
         }
     }
 
@@ -143,7 +142,7 @@ uint64_t MemoryManager::RequestFrame() {
 
             lastAllocatedFrameIndex = i;
 
-            return (i*8 + bit) * 4096;
+            return (static_cast<uint64_t>(i)*8ULL + static_cast<uint64_t>(bit)) * 4096ULL;
         }
     }
 
@@ -151,9 +150,9 @@ uint64_t MemoryManager::RequestFrame() {
 }
 
 void MemoryManager::FreeFrame(uint64_t frameAddr) {
-    frameAddr /= 4096;
-    int index = frameAddr / 8;
-    int bit = frameAddr % 8;
+    frameAddr /= 4096ULL;
+    int index = static_cast<int>(frameAddr / 8ULL);
+    int bit = static_cast<int>(frameAddr % 8ULL);
 
     if (index >= memoryMapLength) return;
 
@@ -186,7 +185,7 @@ int MemoryManager::InitPaging(uint64_t realFrameBufferAddr, uint64_t frameBuffer
         return 4;
     }
 
-    frameBufferMMIO = MapMMIO(realFrameBufferAddr, frameBufferSize, 0, 1);
+    frameBufferMMIO = MapMMIO(realFrameBufferAddr, frameBufferSize, 1ULL << 12, 1);
     // int frameBufferPagesReq = (frameBufferSize - 1) / 4096 + 1;
     // for (int i = 0; i < frameBufferPagesReq; i++) {
     //     MapAddress(frameBufferAddressSpace + 0x200000*i, realFrameBufferAddr + 0x200000*i, true, false, 1);
@@ -263,7 +262,7 @@ int MemoryManager::MapAddress(uint64_t virtAddr, uint64_t realAddr, bool writeEn
 
             uint64_t *pd_ptr = LoadPageEntry(pdpt_ptr[pdptIndex]);
             for (int pdIndex = 0; pdIndex < 512; pdIndex++) {
-                pd_ptr[pdIndex] = FormatPageEntry(realAddr + pdIndex*0x200000, writeEnabled, userLevel, true) | flags;
+                pd_ptr[pdIndex] = FormatPageEntry(realAddr + static_cast<uint64_t>(pdIndex)*0x200000ULL, writeEnabled, userLevel, true) | flags;
             }
         }
     } else {
@@ -349,11 +348,11 @@ WalkPagesRetType MemoryManager::WalkPages(uint64_t virtAddr) {
 
 uint64_t MemoryManager::MapMMIO(uint64_t mmioAddress, uint64_t size, uint64_t flags, int pageSizeLevel) {
     if (size == 0) return 1;
-    uint64_t numSmallPages = pageSizeLevel == 2 ? 512*512 : (pageSizeLevel == 1 ? 512 : 1);
-    uint64_t bytesPerPage = numSmallPages * 4096;
+    uint64_t numSmallPages = pageSizeLevel == 2 ? 512ULL*512ULL : (pageSizeLevel == 1 ? 512ULL : 1ULL);
+    uint64_t bytesPerPage = numSmallPages * 4096ULL;
     mmioIndex = ((mmioIndex + numSmallPages - 1) & ~(numSmallPages -1));
 
-    uint64_t virtAddr = mmioAddressSpace | (mmioIndex*4096);
+    uint64_t virtAddr = mmioAddressSpace | (static_cast<uint64_t>(mmioIndex)*4096ULL);
     uint64_t physAddr = mmioAddress & ~(bytesPerPage-1);
     int numPagesReq = static_cast<int>(((size + mmioAddress - physAddr)-1) / bytesPerPage + 1);
 
@@ -373,10 +372,11 @@ uint64_t MemoryManager::MapMMIO(uint64_t mmioAddress, uint64_t size, uint64_t fl
 }
 
 
-int MemoryManager::InitHeap(int startingSizeBytes) {
-    uint64_t pagesReq = (startingSizeBytes-1) / 4096 + 1;
+int MemoryManager::InitHeap(uint64_t startingSizeBytes) {
+    static_assert(sizeof(HeapNode) % 16 == 0);
+    uint64_t pagesReq = (startingSizeBytes-1) / 4096ULL + 1;
 
-    for (uint64_t pageAddr = 0; pageAddr < pagesReq*4096; pageAddr+=4096) {
+    for (uint64_t pageAddr = 0; pageAddr < pagesReq*4096ULL; pageAddr+=4096ULL) {
         int error = RequestPage(kernelHeapStart + pageAddr);
         if (error) return error;
     }
@@ -386,7 +386,7 @@ int MemoryManager::InitHeap(int startingSizeBytes) {
     head = reinterpret_cast<HeapNode*>(kernelHeapStart);
     head -> prev = nullptr;
     head -> next = nullptr;
-    head -> size = (pagesReq * 4096) - sizeof(HeapNode);
+    head -> size = (pagesReq * 4096ULL) - static_cast<uint64_t>(sizeof(HeapNode));
     head -> free = true;
 
     return 0;
@@ -394,12 +394,13 @@ int MemoryManager::InitHeap(int startingSizeBytes) {
 
 
 
-void * MemoryManager::kmalloc(int bytes) {
-    uint32_t totalNeeded = bytes + sizeof(HeapNode);
+void * MemoryManager::kmalloc(uint64_t bytes) {
+    bytes = (bytes + 15ULL) & ~15ULL; // align 16
+    uint64_t totalNeeded = bytes + sizeof(HeapNode);
 
     HeapNode *current = head;
     while (current -> next != nullptr) {
-        if (current->size >= totalNeeded && current->free) {
+        if (current->size >= bytes && current->free) {
             break;
         }
 
@@ -414,23 +415,23 @@ void * MemoryManager::kmalloc(int bytes) {
 
     if (current -> next == nullptr && current->size < totalNeeded + sizeof(HeapNode)) {
         // new pages must be allocated, and current is currently the end of the linked list
-        int extraNeeded = totalNeeded - current->size + sizeof(HeapNode);   // adding an extra free block to the end
+        uint64_t extraNeeded = totalNeeded - current->size + sizeof(HeapNode);   // adding an extra free block to the end
 
-        int pagesNeeded = (extraNeeded-1) / 4096 + 1;
+        uint64_t pagesNeeded = (extraNeeded-1) / 4096ULL + 1;
         uint64_t currentAddr = (reinterpret_cast<uint64_t>(current) + current->size + sizeof(HeapNode));
-        uint64_t startingPage = (currentAddr + 4095) & ~4095ULL;
-        uint64_t endingPage = startingPage + 4096*pagesNeeded;
+        uint64_t startingPage = (currentAddr + 4095ULL) & ~4095ULL;
+        uint64_t endingPage = startingPage + 4096ULL*pagesNeeded;
         for (uint64_t pageAddr = startingPage; pageAddr < endingPage; pageAddr+=4096) {
             int error = RequestPage(pageAddr);
             if (error) return nullptr;  // what else can i do with the error code?
         }
 
-        current->size += pagesNeeded * 4096; // remember, subtracting a heap node cause a last node has been added
+        current->size += pagesNeeded * 4096ULL; // remember, subtracting a heap node cause a last node has been added
     }
 
     
-    uint32_t remainingSize = current->size - bytes; // not using total needed, cause remaining size must include the header
-    if (remainingSize < sizeof(HeapNode)) {
+    uint64_t remainingSize = current->size - bytes; // not using total needed, cause remaining size must include the header
+    if (remainingSize < static_cast<uint64_t>(sizeof(HeapNode))) {
         remainingSize = 0;  // let it just have the few bytes extra
     }
 
@@ -467,6 +468,7 @@ void * MemoryManager::kmalloc(int bytes) {
 
 
 void MemoryManager::kfree(void *ptr) {
+    if (!ptr) return;
     HeapNode *node = reinterpret_cast<HeapNode *>(reinterpret_cast<uint64_t>(ptr) - sizeof(HeapNode));
 
     node -> free = true;

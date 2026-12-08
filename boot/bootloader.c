@@ -15,6 +15,22 @@ typedef struct {
     UINT8                      Available;
 } ModeInfo;
 
+typedef struct {
+    unsigned char e_ident[16];
+    UINT16 e_type, e_machine;
+    UINT32 e_version;
+    UINT64 e_entry, e_phoff, e_shoff;
+    UINT32 e_flags;
+    UINT16 e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+    UINT32 p_type, p_flags;
+    UINT64 p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+} Elf64_Phdr;
+
+#define PT_LOAD 1
+
 typedef struct __attribute__((packed)) {
     UINT64 FrameBufferBase;
     UINT64 FrameBufferSize;
@@ -67,37 +83,80 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     EFI_FILE_HANDLE kernelFile = NULL;
-    status = uefi_call_wrapper(root->Open, 5, root, &kernelFile, L"\\kernel.bin", EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status)) {
-        Print(L"Error loading kernel.bin!\r\n");
-        stall();
-    }
+    status = uefi_call_wrapper(root->Open, 5, root, &kernelFile, L"\\kernel.elf", EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(status)) { Print(L"Error loading kernel.elf!\r\n"); stall(); }
 
     EFI_FILE_INFO *kernelFileInfo = LibFileInfo(kernelFile);
-    if (kernelFileInfo == NULL) {
-        Print(L"Error getting loading kernel.bin file info!\r\n");
-        stall();
+    UINTN fileSize = kernelFileInfo->FileSize;
+    FreePool(kernelFileInfo);
+
+    // read entire ELF into a temporary buffer
+    void *elfBuf = NULL;
+    UINTN pages = (fileSize - 1) / 4096 + 1;
+    status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAnyPages, EfiLoaderData, pages, (void**)&elfBuf);
+    if (EFI_ERROR(status)) { Print(L"alloc elf buf failed\r\n"); stall(); }
+    UINTN readSize = fileSize;
+    status = uefi_call_wrapper(kernelFile->Read, 3, kernelFile, &readSize, elfBuf);
+    if (EFI_ERROR(status)) { Print(L"read elf failed\r\n"); stall(); }
+
+    Elf64_Ehdr *ehdr = (Elf64_Ehdr*)elfBuf;
+    if (ehdr->e_machine != 0x3E) { Print(L"not x86_64 elf\r\n"); stall(); } // EM_X86_64
+
+    Elf64_Phdr *phdr = (Elf64_Phdr*)((UINT8*)elfBuf + ehdr->e_phoff);
+    UINT64 entry = ehdr->e_entry;
+
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type != PT_LOAD) continue;
+
+        UINT64 phys = phdr[i].p_paddr;          // physical address
+        UINT64 vma  = phdr[i].p_vaddr;
+        UINT64 filesz = phdr[i].p_filesz;
+        UINT64 memsz  = phdr[i].p_memsz;
+        UINT64 offset = phdr[i].p_offset;
+
+        // allocate pages for memsz at physical address
+        UINTN segPages = (memsz - 1) / 4096 + 1;
+        EFI_PHYSICAL_ADDRESS addr = phys;
+        status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAddress, EfiLoaderData, segPages, &addr);
+        if (EFI_ERROR(status)) { Print(L"alloc seg failed\r\n"); stall(); }
+
+        // zero then copy file contents
+        for (UINT64 b = 0; b < memsz; b++) ((UINT8*)phys)[b] = 0;
+        for (UINT64 b = 0; b < filesz; b++) ((UINT8*)phys)[b] = ((UINT8*)elfBuf + offset)[b];
     }
 
-    UINTN numPages = (kernelFileInfo->FileSize - 1) / 4096 + 1;
+    // EFI_FILE_HANDLE kernelFile = NULL;
+    // status = uefi_call_wrapper(root->Open, 5, root, &kernelFile, L"\\kernel.bin", EFI_FILE_MODE_READ, 0);
+    // if (EFI_ERROR(status)) {
+    //     Print(L"Error loading kernel.bin!\r\n");
+    //     stall();
+    // }
 
-    FreePool(kernelFileInfo);   // unallocate the mem again
+    // EFI_FILE_INFO *kernelFileInfo = LibFileInfo(kernelFile);
+    // if (kernelFileInfo == NULL) {
+    //     Print(L"Error getting loading kernel.bin file info!\r\n");
+    //     stall();
+    // }
+
+    // UINTN numPages = (kernelFileInfo->FileSize - 1) / 4096 + 1;
+
+    // FreePool(kernelFileInfo);   // unallocate the mem again
 
     
 
-    status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAddress, EfiLoaderData, numPages, &KernelAddress);
-    if (EFI_ERROR(status)) {
-        Print(L"Error while allocating space for kernel.elf!\r\n");
-        stall();
-    }
+    // status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAddress, EfiLoaderData, numPages, &KernelAddress);
+    // if (EFI_ERROR(status)) {
+    //     Print(L"Error while allocating space for kernel.elf!\r\n");
+    //     stall();
+    // }
 
-    UINTN bufferSize = numPages * 4096;
-    status = uefi_call_wrapper(kernelFile->Read, 3, kernelFile, &bufferSize, (VOID*)KernelAddress);
+    // UINTN bufferSize = numPages * 4096;
+    // status = uefi_call_wrapper(kernelFile->Read, 3, kernelFile, &bufferSize, (VOID*)KernelAddress);
 
-    if (EFI_ERROR(status)) {
-        Print(L"Error while reading kernel.bin!\r\n");
-        stall();
-    }
+    // if (EFI_ERROR(status)) {
+    //     Print(L"Error while reading kernel.bin!\r\n");
+    //     stall();
+    // }
 
 
     // locate GOP, load mode
@@ -268,7 +327,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     
     // call kernel using sysv abi
     void (*kernel_entry)(KernelEntryPacket*) __attribute__((sysv_abi)) = 
-    (void (*)(KernelEntryPacket*)) 0xFFFFFFFF80100000;
+    (void (*)(KernelEntryPacket*)) entry; //0xFFFFFFFF80100000;
     kernel_entry(entryPacket);
     
     stall();

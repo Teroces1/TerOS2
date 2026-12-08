@@ -32,7 +32,7 @@ void Display::SetFrameBuffer(volatile uint8_t *frameBufferVirtual) {
 
 void Display::ClearFront(Color color) {
     if (BPP == 32) {
-        volatile uint32_t* raw_fb = reinterpret_cast<volatile uint32_t*>(FrameBuffer);
+        uint32_t* raw_fb = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(FrameBuffer));
         
         for (int i = 0; i < _totalAllPixels; i++) {
             raw_fb[i] = color;

@@ -1,9 +1,9 @@
 #include "types.hpp"
-#include "VBE/VBE.hpp"
-#include "VBE/FONT.h"
-#include "MemoryManager.hpp"
-#include "InterruptManager.hpp"
-#include "DriveManager.hpp"
+#include "Drivers/VBE/VBE.hpp"
+#include "Drivers/VBE/FONT.h"
+#include "Core/MemoryManager.hpp"
+#include "Core/InterruptManager.hpp"
+#include "Drivers/BlockDevices/DriveManager.hpp"
 
 
 // alignas(16) static uint8_t kernelStack[16384]; // 16 KiB stack
@@ -108,9 +108,37 @@ void CRASH() {
     );
 }
 
+void InitCPU() {
+    // enable SSE
+    uint64_t cr0, cr4;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~(1ULL << 2); // clear emulation
+    cr0 |= (1ULL << 1);  // set monitor coprocessor
+    asm volatile("mov %0, %%cr0" :: "r"(cr0));
+
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 9) | (1ULL << 10); // set OSFXSR and OSXMMEXCPT
+    asm volatile("mov %0, %%cr4" :: "r"(cr4));
+
+    // reprogram IA32_PAT (MSR 0x277) so "PAT4 (bit 12 on 2MiB pages) = Write-Combining (0x01)"
+    uint32_t low, high;
+    asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x277));
+    uint64_t pat = (static_cast<uint64_t>(high) << 32) | low;
+    
+    pat &= ~(0xFFULL << 32); // clear PAT4
+    pat |= (0x01ULL << 32);  // set PAT4 -> write combining (0x01)
+    // ^ BLAZINGLY fast screen writes
+    
+    low = static_cast<uint32_t>(pat);
+    high = static_cast<uint32_t>(pat >> 32);
+    asm volatile("wrmsr" :: "a"(low), "d"(high), "c"(0x277));
+}
+
 
 
 extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPacket) {
+    InitCPU(); // makes screen go BLAZINGLY fast
+
     const volatile EntryTypes::GopModeInfo &gopmode = kernelEntryPacket->ModeTablePtr[kernelEntryPacket->ModeSelected];
 
     VBE::Display mainDisplay(gopmode, reinterpret_cast<uint8_t *>(initialFrameBufferStart + (kernelEntryPacket->FrameBufferBase & 0x1FFFFFull)));
@@ -173,6 +201,37 @@ extern "C" void kernel_main(const EntryTypes::KernelEntryPacket *kernelEntryPack
 
     DriveManager::Fat32System fat32;
     mainDisplay.testPrint("Success Fat32: ", static_cast<int>(fat32.initFat32()), 10);
+
+    mainDisplay.testPrint("ALL FILES/ DIRECTORIES LIST: ");
+    fat32.PrintRoot(mainDisplay);
+
+
+
+    DriveManager::Fat32DirEntry file;
+    
+    mainDisplay.testPrint("Found rand.txt: ", fat32.findEntryInDir(fat32.root(), "RAND    TXT", file), 10);
+    
+    mainDisplay.testPrint("Found test.txt: ", fat32.findEntryInDir(fat32.root(), "TEST    TXT", file), 10);
+    uint8_t* filebuffer = static_cast<uint8_t*>(memMgr.kmalloc(fat32.getReqBufferSize(file.fileSize)));
+
+    mainDisplay.testPrint("test.txt size: ", file.fileSize, 10);
+    mainDisplay.testPrint("reading test.txt, bytes left: ", fat32.readFile(file, filebuffer), 10);
+
+    mainDisplay.testPrint(reinterpret_cast<char*>(filebuffer));
+
+
+    // uint64_t testbytes = memMgr.totalRAMSize / 0x10000;
+    // uint64_t count = 0;
+    // while (1) {
+    //     uint8_t *ptr = reinterpret_cast<uint8_t*>(memMgr.kmalloc(testbytes));
+    //     // if (count %50 == 0)
+    //         mainDisplay.testPrint("heap  used RAM: ", memMgr.GetOccupiedRamAmount() - memMgr.otherReservedRAM, 10);
+    //     if (count %2000 != 0)
+    //         mainDisplay.testPrintLine --;
+    //     *ptr = 3;
+        
+    //     count++;
+    // }
 
     while (1) {
         __asm__ volatile("hlt");

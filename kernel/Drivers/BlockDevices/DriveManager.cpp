@@ -1,6 +1,6 @@
 #include "DriveManager.hpp"
-#include "MemoryManager.hpp"
-#include "VBE/VBE.hpp"
+#include "Core/MemoryManager.hpp"
+#include "Drivers/VBE/VBE.hpp"
 
 using namespace DriveManager;
 
@@ -180,11 +180,6 @@ ERRORS::SataSetupResult BlockDevices::setupSata(VBE::Display &mainDisplay) {
     MEM::MemoryManager &mem = MEM::MemoryManager::GetManager();
 
     // enable pci bus mastering/ access to ram
-    outl(0xCF8, satadrive | 0x04);
-    uint16_t existingCmd = inw(0xCFC);
-    existingCmd |= (1U << 1) | (1U << 2);
-    outl(0xCF8, satadrive | 0x04);
-    outw(0xCFC, existingCmd);
 
 
     rawSataBuffer = reinterpret_cast<uint8_t*>(mem.kmalloc(8192));
@@ -425,6 +420,8 @@ bool isEspGuid(const uint8_t *guid) {
 
 
 ERRORS::Fat32InitResult Fat32System::initFat32() {
+    static_assert(sizeof(Fat32DirEntry) == 32, "Fat32DirEntry must be 32 bytes");
+
     BlockDevices &sataReader = BlockDevices::GetManager();
     MEM::MemoryManager &memMgr = MEM::MemoryManager::GetManager();
 
@@ -484,5 +481,190 @@ ERRORS::Fat32InitResult Fat32System::initFat32() {
         return ERRORS::Fat32InitResult::MISSING_BOOT_SECTOR_SIGNATURE;
     }
 
+    constexpr char EXPECTED_LABEL[11] = {'T', 'E', 'R', 'O', 'S', '_', 'E', 'F', 'I', ' ', ' '};
+
+    for (int i = 0; i < 11; i++) {
+        if (bootSector.volumeLabel[i] != EXPECTED_LABEL[i]) {
+            return ERRORS::Fat32InitResult::INVALID_VOLUME_LABEL;
+        }
+    }
+
+    partitionStartLba = targetPartitionLba;
+    sectorsPerCluster = bootSector.sectorsPerCluster;
+    fatStartLBA = targetPartitionLba + bootSector.reservedSectorCount;
+    dataStartLba = fatStartLBA + (static_cast<uint64_t>(bootSector.numFats) * static_cast<uint64_t>(bootSector.fatSize32));
+    rootCluster = bootSector.rootCluster;
+
+
+
+    
+
     return ERRORS::Fat32InitResult::SUCCESS;
+}
+
+
+uint32_t Fat32System::GetNextCluster(uint32_t cluster) {
+    uint32_t sectorLba = fatStartLBA + cluster / (512/4);
+
+    if (sectorLba != cachedSector) {
+        if (BlockDevices::GetManager().sataReadSectors(sectorLba, 1, reinterpret_cast<uint8_t*>(cachedFat)) != ERRORS::SataReadResult::SUCCESS) {
+            return 0x0FFFFFFF; // TODO: better error reporting
+        }
+        cachedSector = sectorLba;
+    }
+
+    uint32_t val = cachedFat[cluster % (512/4)];
+    return val & 0x0FFFFFFF;
+}
+
+void convFileName(bool directory, char *name, char* ext, char* result) {
+    int i = 0;
+    result[i++] = '[';
+    result[i++] = directory ? 'd' : 'f';
+    result[i++] = ']';
+    result[i++] = ' ';
+    
+    int lastSpace = 8;
+    for (int j = 0; j < 8; j++) {
+        if (lastSpace == 8 && name[j] == ' ') lastSpace = j;
+        else if (name[j] != ' ') lastSpace = 8;
+
+        result[i++] = name[j];
+    }
+
+    i -= (8 - lastSpace);   // cut off the terminating spaces
+
+    if (!directory) {
+        result[i++] = '.';
+        lastSpace = 3;
+        for (int j = 0; j < 3; j++) {
+            if (lastSpace == 3 && ext[j] == ' ') lastSpace = j;
+            else if (ext[j] != ' ') lastSpace = 3;
+
+            result[i++] = ext[j];
+        }
+
+        if (lastSpace == 0) {
+            i--;    // so '.' gets subtracted
+        }
+
+        i -= (3 - lastSpace);   // cut off the terminating spaces
+    }
+
+    for (int j = i; j < 17; j++) {
+        result[j] = '\0';
+    }
+}
+
+
+void Fat32System::PrintRoot(VBE::Display &mainDisplay) {
+    MEM::MemoryManager &mem = MEM::MemoryManager::GetManager();
+
+    uint32_t cluster = rootCluster;
+
+    char finalName[4+8+1+3+1]; // 4 long prefix + 8 long name + dot + 3 ext + \0
+
+    Fat32DirEntry *entries = reinterpret_cast<Fat32DirEntry*>(mem.kmalloc(512*sectorsPerCluster));
+    if (entries == nullptr) return;
+
+    
+    while (cluster < 0x0FFFFFF8) {
+        if (BlockDevices::GetManager().sataReadSectors(clusterToLba(cluster), sectorsPerCluster, reinterpret_cast<uint8_t*>(entries)) != ERRORS::SataReadResult::SUCCESS) return;
+
+        int i = 0;
+        while (i < (512/32 * sectorsPerCluster) && entries[i].name[0] != 0x00) {
+            if (static_cast<uint8_t>(entries[i].name[0]) == 0xE5) { // deleted file
+                i++;
+                continue;
+            }
+            if (entries[i].attributes == 0x0F || (entries[i].attributes & 0x08)) { // long file names or a volume ID
+                i++;
+                continue;
+            }
+
+            bool isDirectory = (entries[i].attributes & 0x10) != 0;
+
+            convFileName(isDirectory, entries[i].name, entries[i].ext, finalName);
+
+            mainDisplay.testPrint(finalName);
+
+            i++;
+        }
+
+
+        cluster = GetNextCluster(cluster);
+    }
+
+    mem.kfree(entries);
+}
+
+bool Fat32System::findEntryInDir(uint32_t dirCluster, const char* target83, Fat32DirEntry& outEntry) {
+    MEM::MemoryManager &mem = MEM::MemoryManager::GetManager();
+
+    Fat32DirEntry *entries = reinterpret_cast<Fat32DirEntry*>(mem.kmalloc(512*sectorsPerCluster));
+    if (entries == nullptr) return false;
+
+    
+    while (dirCluster < 0x0FFFFFF8) {
+        if (BlockDevices::GetManager().sataReadSectors(clusterToLba(dirCluster), sectorsPerCluster, reinterpret_cast<uint8_t*>(entries)) != ERRORS::SataReadResult::SUCCESS) {
+            mem.kfree(entries);
+            return false;
+        }
+
+        int i = 0;
+        while (i < (512/32 * sectorsPerCluster) && entries[i].name[0] != 0x00) {
+            if (static_cast<uint8_t>(entries[i].name[0]) == 0xE5u) { // deleted file
+                i++;
+                continue;
+            }
+            if (entries[i].attributes == 0x0F || (entries[i].attributes & 0x08)) { // long file names or a volume ID
+                i++;
+                continue;
+            }
+            bool match = true;
+            for (int j = 0; j < 11; j++) {
+                if (entries[i].name[j] != target83[j]) {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match) {
+                outEntry = entries[i];
+                mem.kfree(entries);
+                return true;
+            }
+
+            i++;
+        }
+
+
+        dirCluster = GetNextCluster(dirCluster);
+    }
+
+    mem.kfree(entries);
+
+    return false;
+}
+
+long long Fat32System::readFile(const Fat32DirEntry& entry, uint8_t* buffer) {
+    uint8_t *start = buffer;
+
+    uint32_t cluster = (static_cast<uint32_t>(entry.firstClusterHigh) << 16) | entry.firstClusterLow;
+    long long bytesLeft = static_cast<long long>(entry.fileSize);
+    while (cluster < 0x0FFFFFF8 && bytesLeft > 0) {
+        int sectorsToRead = bytesLeft >= sectorsPerCluster*512 ? sectorsPerCluster : (bytesLeft - 1) / 512 + 1;
+        if (BlockDevices::GetManager().sataReadSectors(clusterToLba(cluster), sectorsToRead, buffer) != ERRORS::SataReadResult::SUCCESS) {
+            return bytesLeft;
+        }
+
+        bytesLeft -= sectorsToRead * 512;
+        buffer = reinterpret_cast<uint8_t*>(reinterpret_cast<uint64_t>(buffer) + sectorsToRead*512);
+
+        cluster = GetNextCluster(cluster);
+    }
+
+    start[entry.fileSize] = '\0';
+
+    return bytesLeft;   // should be <= 0 if success
 }

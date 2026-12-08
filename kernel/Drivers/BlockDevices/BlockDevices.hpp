@@ -2,12 +2,60 @@
 #define DRIVEMANAGER_H
 
 #include "types.hpp"
-#include "VBE/VBE.hpp"
+#include "Drivers/VBE/VBE.hpp"
 
 using namespace Kernel;
 
-namespace DriveManager {
-    // at ABAR
+namespace BlockDevices {
+    class BlockDevice {
+    public:
+        virtual ~BlockDevice() = default;
+
+        virtual const char* deviceName() const = 0;
+        virtual uint64_t sectorCount() const = 0;
+        virtual uint32_t sectorSize() const = 0;
+
+        virtual bool readSectors(uint64_t lba, uint32_t count, void* buffer) = 0;
+        virtual bool writeSectors(uint64_t lba, uint32_t count, const void* buffer) = 0;
+    };
+
+    // will allow partitions at offsets like 67
+    class PartitionBlockDevice {
+    private:
+        BlockDevice *blockDevice;
+        uint64_t startingLba;
+        uint64_t sectorCount;
+        char name[16];  // padded by space
+    public:
+        PartitionBlockDevice(BlockDevice* parent, uint64_t startLba, uint64_t count, const char* partName)
+            : blockDevice(parent), startingLba(startLba), sectorCount(count) {
+            int i = 0;
+            while (i < 16 && partName[i] != '\0') {
+                name[i] = partName[i];
+                i++;
+            }
+
+            for (; i < 16; i++) {
+                name[i] = ' ';
+            }
+        }
+
+        const char* deviceName() const override { return name; }
+        uint64_t sectorCount() const override { return sectorCount; }
+        uint32_t sectorSize() const override { return blockDevice->sectorSize(); }
+
+        bool readSectors(uint64_t lba, uint32_t count, void* buffer) override {
+            if (lba + count > sectorCount) return false;
+            return parent_->read_sectors(startLba + lba, count, buffer);
+        }
+
+        bool writeSectors(uint64_t lba, uint32_t count, const void* buffer) override {
+            if (lba + count > sectorCount) return false;
+            return parent_->write_sectors(startLba + lba, count, buffer);
+        }
+    };
+
+    // at ABAR (bar5)
     struct __attribute__((packed)) GBAControlRegs {
         uint32_t HostCapabilities;  // tells how many ports the controller supports (bits 0-4) and command slots per port (8-12)
         uint32_t GlobalHostControl; // bit 31: AHCI enable (set to 1), Bit 0: HBA reset (resets controller, this bit auto gets set back to 0 when done)
@@ -110,6 +158,13 @@ namespace DriveManager {
         HbaPrdtEntry prdt_entry[32]; // Flexible array of 1 or more PRDT entries (starts at offset 0x80)
     };
 
+    class BlockDevice {
+    public:
+        virtual uint32_t getSectorSize() const = 0; // Usually 512
+        virtual bool readSectors(uint64_t lba, uint32_t count, uint8_t* buffer) = 0;
+        virtual bool writeSectors(uint64_t lba, uint32_t count, const uint8_t* buffer) = 0;
+    };
+
     class BlockDevices {
     private:
         static BlockDevices *Instance;
@@ -204,11 +259,54 @@ namespace DriveManager {
         uint16_t bootSectorSignature;   // Must be 0xAA55 (bytes 0x55, 0xAA on disk)
     };
 
+    struct __attribute__((packed)) Fat32DirEntry {
+        char     name[8];            // Offset 0x00 (8B): Short filename, uppercase, space-padded (e.g., "KERNEL  ")
+        char     ext[3];             // Offset 0x03 (3B): File extension, uppercase, space-padded (e.g., "BIN")
+        uint8_t  attributes;         // Offset 0x0B (1B): Bitmask (0x01=ReadOnly, 0x02=Hidden, 0x04=System, 0x08=VolumeID, 0x10=Directory, 0x20=Archive, 0x0F=LFN)
+        uint8_t  reserved;           // Offset 0x0C (1B): Reserved for Windows NT (case flags)
+        uint8_t  createTimeTenths;   // Offset 0x0D (1B): Creation time in tenths of a second (0–199)
+        uint16_t createTime;         // Offset 0x0E (2B): Creation time (Hours: 15-11, Mins: 10-5, Secs/2: 4-0)
+        uint16_t createDate;         // Offset 0x10 (2B): Creation date (Year-1980: 15-9, Month: 8-5, Day: 4-0)
+        uint16_t accessDate;         // Offset 0x12 (2B): Last access date
+        uint16_t firstClusterHigh;   // Offset 0x14 (2B): High 16 bits of the entry's starting cluster
+        uint16_t writeTime;          // Offset 0x16 (2B): Last modification time
+        uint16_t writeDate;          // Offset 0x18 (2B): Last modification date
+        uint16_t firstClusterLow;    // Offset 0x1A (2B): Low 16 bits of the entry's starting cluster
+        uint32_t fileSize;           // Offset 0x1C (4B): File size in bytes (always 0 for directories!)
+    };
+
 
     class Fat32System {
     private:
-    public:
+        alignas(16) uint32_t cachedFat[512/4];
+        uint32_t cachedSector = 0;
+
+        uint64_t partitionStartLba = 0;
+        uint64_t fatStartLBA = 0;
+        uint64_t dataStartLba = 0;
+        uint32_t rootCluster = 0;
+        uint8_t sectorsPerCluster = 0;
+
+
+        inline uint64_t clusterToLba(uint32_t cluster) {
+            return dataStartLba + (static_cast<uint64_t>(cluster - 2) * static_cast<uint64_t>(sectorsPerCluster));
+        }
+
+        uint32_t GetNextCluster(uint32_t cluster);
+
+        
+        public:
         ERRORS::Fat32InitResult initFat32();
+        void PrintRoot(VBE::Display &mainDisplay);
+        bool findEntryInDir(uint32_t dirCluster, const char* target83, Fat32DirEntry& outEntry);
+        long long readFile(const Fat32DirEntry& entry, uint8_t* buffer);
+
+        inline uint64_t getReqBufferSize(uint64_t filesize) {
+            return ((filesize + 511) & ~511ULL) + 16*((filesize & 511ULL) == 0); // also includes a 16 byte buffer (kmalloc makes it 16 aligned anyway) for the last \0 character if needed
+        }
+        inline uint32_t root() {
+            return rootCluster;
+        } 
     };
 }
 

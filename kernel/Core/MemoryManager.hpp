@@ -48,7 +48,7 @@ namespace MEM {
     struct HeapNode {   // should i use packed here? it would reduce the struct size to the minimum so might be useful
         HeapNode *prev; // need to store prev for grouping multiple free nodes, right?
         HeapNode *next;
-        uint32_t size;
+        uint64_t size;
         bool free;
     };
 
@@ -124,9 +124,9 @@ namespace MEM {
 
         uint64_t MapMMIO(uint64_t mmioAddress, uint64_t size, uint64_t flags, int pageSizeLevel);
 
-        int InitHeap(int startingSizeBytes);
+        int InitHeap(uint64_t startingSizeBytes);
 
-        void * kmalloc(int bytes);
+        void * kmalloc(uint64_t bytes);
 
         void getTotalHeapUsed(HeapData &data);
 

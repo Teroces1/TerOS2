@@ -11,7 +11,7 @@ OBJCOPY = $(TOOLCHAIN_PREFIX)objcopy
 AS      = nasm
 
 # --- Kernel Compiler / Linker Flags ---
-CFLAGS  = -ffreestanding -m64 -O0 -Wall -Wextra -MMD -MP -fno-pic -fno-pie -fno-plt -fno-stack-protector -mno-red-zone -mgeneral-regs-only -mcmodel=kernel
+CFLAGS  = -ffreestanding -m64 -O0 -Wall -Wextra -MMD -MP -fno-pic -fno-pie -fno-plt -fno-stack-protector -mno-red-zone -mgeneral-regs-only -mcmodel=kernel -I./kernel
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti -Wall -Wextra -mpopcnt
 LDFLAGS = -T linker.ld -m elf_x86_64 -z noexecstack --no-warn-rwx-segments
 
@@ -111,7 +111,7 @@ $(BUILD_DIR)/kernel.bin: $(BUILD_DIR)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
 
 # --- 3. Construct Final UEFI Disk Image (Hardware Compatible) ---
-$(IMAGE): $(BUILD_DIR)/BOOTX64.EFI $(BUILD_DIR)/kernel.bin
+$(IMAGE): $(BUILD_DIR)/BOOTX64.EFI $(BUILD_DIR)/kernel.elf
 	@mkdir -p $(dir $@)
 	@echo "Creating Hardware-Compatible UEFI disk image..."
 	
@@ -126,7 +126,7 @@ $(IMAGE): $(BUILD_DIR)/BOOTX64.EFI $(BUILD_DIR)/kernel.bin
 	
 	# 3. Format the partition as FAT32. 
 	# We use @@1048576 to tell mtools to format at the 1MB offset (2048 sectors * 512 bytes)
-	@mformat -i $(IMAGE)@@1048576 -F -v "OS_EFI" ::
+	@mformat -i $(IMAGE)@@1048576 -F -v "TEROS_EFI" ::
 	
 	# 4. Create the UEFI boot directory structure
 	@mmd -i $(IMAGE)@@1048576 ::/EFI
@@ -137,8 +137,10 @@ $(IMAGE): $(BUILD_DIR)/BOOTX64.EFI $(BUILD_DIR)/kernel.bin
 	@mcopy -i $(IMAGE)@@1048576 $(BUILD_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	
 	@echo " -> Injecting kernel.elf..."
-	@mcopy -i $(IMAGE)@@1048576 $(BUILD_DIR)/kernel.bin ::/kernel.bin
+	@mcopy -i $(IMAGE)@@1048576 $(BUILD_DIR)/kernel.elf ::/kernel.elf
 
+	@echo " -> Injecting test.txt..."
+	@mcopy -i $(IMAGE)@@1048576 testText.txt ::/test.txt
 # 	@echo " -> Injecting startup.nsh..."
 # 	@mcopy -i $(IMAGE)@@1048576 $(BOOT_DIR)/startup.nsh ::/startup.nsh
 	

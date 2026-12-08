@@ -7,6 +7,10 @@ namespace Kernel {
     using uint16_t = __UINT16_TYPE__;
     using uint32_t = __UINT32_TYPE__;
     using uint64_t = __UINT64_TYPE__;
+    using int8_t  = __INT8_TYPE__;
+    using int16_t = __INT16_TYPE__;
+    using int32_t = __INT32_TYPE__;
+    using int64_t = __INT64_TYPE__;
 
     inline void outb(uint16_t port, uint8_t val) {
         asm volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -64,6 +68,7 @@ namespace Kernel {
             MISSING_GPT_HEADER = 2,
             NO_ESP_PARTITION = 3,
             MISSING_BOOT_SECTOR_SIGNATURE = 4,
+            INVALID_VOLUME_LABEL = 5, // must be TEROS_EFI
         };
     }
 

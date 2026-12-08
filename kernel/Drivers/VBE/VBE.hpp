@@ -1,7 +1,7 @@
 #ifndef VBE_H
 #define VBE_H
 
-#include "../types.hpp"
+#include "types.hpp"
 using namespace Kernel;
 
 namespace VBE {
